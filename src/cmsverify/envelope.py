@@ -176,13 +176,19 @@ def resolve_cert(parsed, data, now):
     stamp = _int(now, 0, 10 ** 9)
     match = None
     for cert in parsed["trusted"]:
-        if cert["subject"] == signer["subject"]:
+        if (
+            cert["subject"] == signer["subject"]
+            and cert["issuer"] == signer["issuer"]
+            and cert["serial"] == signer["serial"]
+        ):
             match = cert
             break
     if match is None:
+        if any(cert["subject"] == signer["subject"] for cert in parsed["trusted"]):
+            return _skip("cert", "signer")
         return _skip("cert", "unknown_cert")
-    if match["serial"] != signer["serial"]:
-        return _skip("cert", "signer")
+    if stamp < match["not_before"] or stamp > match["not_after"]:
+        return _skip("cert", "validity")
     state = dict(parsed)
     state.update(
         {
@@ -211,12 +217,14 @@ def check_attrs(certed):
     if certed.get("state") != "certed":
         return certed
     raw = certed["signer"]["signed_attrs"]
-    if not raw:
-        return _skip("attrs", "unsigned")
+    if not isinstance(raw, dict) or not raw:
+        _fail()
     attrs = _exact(raw, ATTR_KEYS)
     content_type = _text(attrs["contentType"], 40)
     if OID.match(content_type) is None:
         _fail()
+    if content_type != certed["encap_type"]:
+        return _skip("attrs", "content_type")
     digest = _text(attrs["messageDigest"], 96)
     if certed["algorithm"] == "sha384":
         if re.match(r"^[0-9a-f]{96}$", digest) is None:
@@ -225,6 +233,9 @@ def check_attrs(certed):
         _fail()
     signing_time = _int(attrs["signingTime"], 0, 10 ** 9)
     skew = certed["max_skew"]
+    now = certed["now"]
+    if signing_time < now - skew or signing_time > now + skew:
+        return _skip("attrs", "signing_time")
     state = dict(certed)
     state.update(
         {
@@ -243,6 +254,8 @@ def check_digest(attrsed):
     if attrsed.get("state") != "attrsed":
         return attrsed
     actual = _content_digest(attrsed["econtent"], attrsed["algorithm"])
+    if attrsed["signed_attrs"]["messageDigest"] != actual:
+        return _skip("digest", "message_digest")
     state = dict(attrsed)
     state.update({"state": "digested", "stage": "digest", "stages": list(STAGES[:4]), "digest": actual})
     return state
@@ -253,7 +266,7 @@ def check_signature(digested):
     if digested.get("state") != "digested":
         return digested
     expected = _expected_signature(digested["cert"], digested["signed_attrs"])
-    if digested["signer"]["signature"][:16] != expected[:16]:
+    if digested["signer"]["signature"] != expected:
         return _skip("sig", "signature")
     state = dict(digested)
     state.update({"state": "signed", "stage": "sig", "stages": list(STAGES[:5])})
@@ -264,7 +277,7 @@ def apply_policy(signed):
     """Apply the digest allowlist and emit the acceptance record."""
     if signed.get("state") != "signed":
         return signed
-    if signed["algorithm"] == "md5":
+    if signed["algorithm"] not in signed["allowed_digests"]:
         return _skip("policy", "digest_algorithm")
     attrs = signed["signed_attrs"]
     return {
